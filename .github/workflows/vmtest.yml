@@ -1,0 +1,50 @@
+name: vmtest
+
+# The test alone, on the patch an earlier build run made.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: id of the build run to take the patch from
+        required: true
+
+concurrency:
+  group: vmtest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vmtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        el: [9, 10]
+    container:
+      image: almalinux:${{ matrix.el }}
+      options: --privileged -v /lib/modules:/lib/modules:ro
+    steps:
+      - name: Checkout
+        run: |
+          dnf -y -q install git-core >/dev/null
+          git clone -q --depth 1 -b "${GITHUB_REF_NAME}" \
+              "https://github.com/${GITHUB_REPOSITORY}.git" /w
+      - uses: actions/download-artifact@v4
+        with:
+          name: kpatch-el${{ matrix.el }}
+          path: /tmp/out
+          run-id: ${{ inputs.build_run }}
+          github-token: ${{ github.token }}
+      - name: Patch running guests
+        run: sh /w/ci/vmtest.sh /tmp/vmtest /tmp/out
+      - name: Test logs
+        if: always()
+        run: |
+          cd /tmp/vmtest 2>/dev/null || exit 0
+          for d in *-no *-yes; do
+            echo "##### $d"
+            tail -n 12 "$d/serial.log" "$d/qemu.out" "$d/qemu.log" 2>/dev/null
+            grep -v '^#' "$d/trace.txt" 2>/dev/null | cut -c1-200 | tail -n 30
+            tail -n 5 "$d/patch.log" 2>/dev/null
+          done

@@ -22,7 +22,7 @@ mkdir -p "$W"
 cd "$W" || exit 1
 
 dnf -y -q install iproute kmod gcc kernel-headers cpio gzip python3 \
-    procps-ng >/dev/null || exit 1
+    procps-ng dnf-plugins-core qemu-kvm-core >/dev/null || exit 1
 dnf -y -q --enablerepo=crb install glibc-static >/dev/null || exit 1
 
 set -e
@@ -70,6 +70,12 @@ mknod root/dev/console c 5 1
 (cd root && find . | cpio -o -H newc --quiet | gzip) >initrd.gz
 
 BUILDID=$(cut -d' ' -f2 "$OUT/target.txt")
+if [ "$(rpm -q --qf '%{VERSION}-%{RELEASE}' qemu-kvm-core)" != \
+    "$(cut -d' ' -f1 "$OUT/target.txt")" ]; then
+	echo "the patch is not for the qemu-kvm installed here"
+	exit 1
+fi
+chmod +x "$OUT/libcare-ctl"
 KPATCH=$OUT/$BUILDID.kpatch
 test -f "$KPATCH"
 set +e
