@@ -1,0 +1,39 @@
+name: selftest
+
+on:
+  push:
+    paths:
+      - tools/**
+      - tests/sample/**
+      - ci/selftest.sh
+      - ci/libcare.sh
+      - .github/workflows/selftest.yml
+  workflow_dispatch:
+
+concurrency:
+  group: selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        el: [9, 10]
+    container:
+      image: almalinux:${{ matrix.el }}
+      options: --privileged
+    steps:
+      - name: Checkout
+        run: |
+          dnf -y -q install git-core >/dev/null
+          git clone -q --depth 1 -b "${GITHUB_REF_NAME}" \
+              "https://github.com/${GITHUB_REPOSITORY}.git" /w
+      - name: Patch and unpatch a running program
+        run: sh /w/ci/selftest.sh /tmp/selftest
+      - name: Logs
+        if: always()
+        run: |
+          cd /tmp/selftest && tail -n 60 patch.log unpatch.log err.txt 2>/dev/null || :
