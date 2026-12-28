@@ -10,7 +10,8 @@ W=${1:-/tmp/build}
 OUT=${2:-/tmp/out}
 ID=c137688
 PATCH=$TOP/patches/el/qemu-10.1.0-cve-2026-137688.patch
-FUNCS=$(grep -v '^#' "$TOP/patches/el/qemu-10.1.0.functions")
+LIST=$TOP/patches/el/qemu-10.1.0.functions
+FUNCS=$(grep -v '^#' "$LIST" | awk 'NF == 1 { print $1 }')
 SOURCES="hw/virtio/virtio-pci.c hw/virtio/vhost.c hw/virtio/vhost-backend.c
     hw/net/vhost_net.c"
 
@@ -34,7 +35,7 @@ if [ "$(eu-readelf -n "$DBG" | sed -n 's/.*Build ID: //p')" != "$BUILDID" ]; the
 	exit 1
 fi
 
-sh "$TOP/ci/checkfuncs.sh" "$DBG" $FUNCS
+sh "$TOP/ci/checkfuncs.sh" "$QEMU" "$DBG" "$LIST"
 
 dnf -q download --source qemu-kvm
 ls qemu-kvm-"$NVR"*.src.rpm

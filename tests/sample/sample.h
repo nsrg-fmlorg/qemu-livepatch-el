@@ -17,7 +17,7 @@ int	scale(int);
  * qemu-kvm, and INLINABLE is for seeing that it finds it.
  */
 #ifdef INLINABLE
-int	total(struct box *);
+int	total(struct box *) __attribute__((always_inline));
 #else
 int	total(struct box *) __attribute__((noinline));
 #endif

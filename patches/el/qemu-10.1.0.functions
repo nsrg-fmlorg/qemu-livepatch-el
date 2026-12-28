@@ -1,9 +1,11 @@
-# The functions patches/el/qemu-10.1.0-cve-2026-137688.patch changes.
-# Each is replaced in the running process.  build.sh stops when the
-# distributed binary has one of them inlined into a function that is not
-# on this list, because that copy would be left unpatched.
+# The functions the patch replaces in the running process, one a line.
+#
+# A function followed by "inlined" is changed by the patch but not replaced:
+# the optimizer changed how it takes its arguments, so nothing compiled on
+# its own can stand in for it.  All of its callers have to be replaced
+# instead, which checkfuncs.sh makes sure of.
 virtio_pci_common_write
-vhost_memory_map
+vhost_memory_map inlined
 vhost_dev_set_log
 vhost_virtqueue_start
 do_vhost_virtqueue_stop

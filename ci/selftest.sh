@@ -28,13 +28,16 @@ strip -o sample sample.debug
 dnf -y -q install gdb llvm >/dev/null
 clang $CFLAGS -DINLINABLE -flto=thin -fuse-ld=lld -pie -o inlined.debug \
     "$S/main.c" "$S/lib.c"
-if sh "$TOP/ci/checkfuncs.sh" inlined.debug total >inlined.log 2>&1; then
+echo total >list.txt
+if sh "$TOP/ci/checkfuncs.sh" inlined.debug inlined.debug list.txt \
+    >inlined.log 2>&1; then
 	cat inlined.log
+	gdb -q -batch -ex "break total" -ex "info breakpoints" inlined.debug
 	echo "FAIL: checkfuncs.sh does not see that total() was inlined"
 	exit 1
 fi
 grep FAIL inlined.log
-sh "$TOP/ci/checkfuncs.sh" sample.debug total
+sh "$TOP/ci/checkfuncs.sh" sample sample.debug list.txt
 clang $CFLAGS -DPATCHED -ffunction-sections -fdata-sections \
     -fno-omit-frame-pointer -c -o lib.patched.o "$S/lib.c"
 
