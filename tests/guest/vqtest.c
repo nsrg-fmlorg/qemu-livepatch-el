@@ -46,8 +46,7 @@
 #define RXQ		0
 #define TXQ		1
 #define IDLEQ		3		/* TX of a second pair, never used */
-#define HUGE		(2UL << 20)	/* a huge page of x86-64 */
-#define POOL_PAGES	(HUGE / PAGE)	/* to find adjacent pages in */
+#define POOL_PAGES	4096		/* to find adjacent pages in */
 #define LEGACY_MAX_NUM	1024		/* largest queue QEMU can have */
 #define FRAME_LEN	60		/* shortest Ethernet frame, no FCS */
 /* 4.1.2: a modern device has the ID 0x1040 plus its device type. */
@@ -79,7 +78,7 @@ static uint64_t		 frame_gpa;
 static uint64_t		 not_ram_gpa;
 static int		 has_ring_reset;
 static unsigned		 legacy_port;	/* BAR 0 of a transitional device */
-static uint8_t		*pool;
+static uint64_t		 pool[POOL_PAGES];	/* their addresses, sorted */
 static unsigned		 pool_next;
 static uint32_t		 net_features;	/* device features to ask for */
 
@@ -411,9 +410,9 @@ set_queue(unsigned n, enum ring_place place)
 
 static void	reset_device(void);
 
-/* 3.1.1, steps 1 to 8. */
+/* 3.1.1, steps 1 to 6. */
 static void
-bring_up(enum ring_place tx_place)
+negotiate(void)
 {
 	uint32_t hi, lo, want;
 
@@ -447,7 +446,13 @@ bring_up(enum ring_place tx_place)
 	    VIRTIO_CONFIG_S_DRIVER | VIRTIO_CONFIG_S_FEATURES_OK);
 	if (!(r8(VIRTIO_PCI_COMMON_STATUS) & VIRTIO_CONFIG_S_FEATURES_OK))
 		fail("device refuses the features");
+}
 
+/* 3.1.1, steps 1 to 8. */
+static void
+bring_up(enum ring_place tx_place)
+{
+	negotiate();
 	set_queue(RXQ, RINGS_OURS);
 	set_queue(TXQ, tx_place);
 
@@ -549,39 +554,45 @@ reset_device(void)
 	}
 }
 
-/* The address of this many pages of ours that lie next to each other. */
+static int
+by_address(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+
+	return (x > y) - (x < y);
+}
+
+/*
+ * The address of this many pages of ours that lie next to each other in
+ * the memory of the guest.  Where they are in ours does not matter: only
+ * the device looks at them.
+ */
 static uint64_t
 adjacent_pages(unsigned want)
 {
-	uint64_t first, gpa;
+	uint8_t *p;
 	unsigned i, run;
 
-	if (pool == NULL) {
-		/*
-		 * Single pages come in any order.  A huge page is one piece,
-		 * and the kernel gives one where it is asked to.
-		 */
-		pool = mmap(NULL, 2 * HUGE, PROT_READ | PROT_WRITE,
-		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (pool == MAP_FAILED)
+	if (pool[0] == 0) {
+		p = mmap(NULL, POOL_PAGES * PAGE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE,
+		    -1, 0);
+		if (p == MAP_FAILED)
 			fail("mmap: %m");
-		pool = (uint8_t *)(((uintptr_t)pool + HUGE - 1) & ~(HUGE - 1));
-		madvise(pool, HUGE, MADV_HUGEPAGE);
-		memset(pool, 0, HUGE);
-		if (mlock(pool, HUGE) == -1)
-			fail("mlock: %m");
+		memset(p, 0, POOL_PAGES * PAGE);
+		for (i = 0; i < POOL_PAGES; i++)
+			pool[i] = gpa_of(p + i * PAGE);
+		qsort(pool, POOL_PAGES, sizeof(pool[0]), by_address);
 	}
-	first = 0;
 	run = 0;
 	for (i = pool_next; i < POOL_PAGES; i++) {
-		gpa = gpa_of(pool + i * PAGE);
-		if (run == 0 || gpa != first + run * PAGE) {
-			first = gpa;
-			run = 0;
-		}
-		if (++run == want) {
+		if (run != 0 && pool[i] == pool[i - 1] + PAGE)
+			run++;
+		else
+			run = 1;
+		if (run == want) {
 			pool_next = i + 1;
-			return first;
+			return pool[i - (want - 1)];
 		}
 	}
 	fail("no %u adjacent pages", want);
@@ -655,10 +666,10 @@ misbehave(const char *mode)
 		set_queue(TXQ, RINGS_OURS);
 	} else if (strcmp(mode, "idlereset") == 0) {
 		/*
-		 * With the device stopped, give a queue that never ran its
-		 * rings and reset it.
+		 * With the device not yet running, give a queue that never
+		 * ran its rings and reset it.
 		 */
-		reset_device();
+		negotiate();
 		w16(VIRTIO_PCI_COMMON_Q_SELECT, IDLEQ);
 		if (r16(VIRTIO_PCI_COMMON_Q_SIZE) == 0) {
 			say("vqtest: SKIP: device has no queue %d\n", IDLEQ);
