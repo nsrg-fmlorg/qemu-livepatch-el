@@ -13,8 +13,15 @@
 #   NOT-RAM  VHOST_SET_VRING_ADDR passes an address outside the mapping of
 #            guest RAM: a bounce buffer on QEMU's heap.
 #
+# Enabling a queue that is already running gives the kernel nothing new,
+# because it refuses to change a queue that has a backend.  What shows there
+# is QEMU trying:
+#
+#   RESTART  "Error when restarting the queue" from an unpatched QEMU, and
+#            the guest error about the enabled queue from a patched one.
+#
 # An unpatched QEMU has to show the one the mode is known to cause, or the
-# test proves nothing; a patched one must show neither and go on working.
+# test proves nothing; a patched one must show none and go on working.
 #
 
 import argparse
@@ -22,7 +29,7 @@ import re
 import sys
 
 EXPECT = {'cold': 'STALE', 'qreset': 'STALE', 'bounce': 'NOT-RAM',
-          'qenable': 'NOT-RAM', 'none': None}
+          'qenable': 'RESTART', 'none': None}
 
 FIELD = re.compile(r'(\w+)=(\S+)')
 
@@ -62,6 +69,8 @@ def main():
     ap.add_argument('--ram', required=True, help='START-END of guest RAM')
     ap.add_argument('--serial', required=True)
     ap.add_argument('--status', type=int, required=True)
+    ap.add_argument('--qemu-out', required=True)
+    ap.add_argument('--qemu-log', required=True)
     args = ap.parse_args()
 
     ram = [int(x, 16) for x in args.ram.split('-')]
@@ -72,6 +81,12 @@ def main():
 
     seen = sum(1 for l in trace if 'lp_vhost:' in l)
     found = findings(trace, args.mark, args.set_backend, args.set_addr, ram)
+    with open(args.qemu_out, errors='replace') as f:
+        qemu_out = f.read()
+    with open(args.qemu_log, errors='replace') as f:
+        qemu_log = f.read()
+    if args.mode == 'qenable' and 'Error when restarting' in qemu_out:
+        found.append(('RESTART', 1, 'QEMU restarted the running queue'))
     kinds = sorted(set(k for k, _, _ in found))
     for kind, idx, what in found:
         print('  %s on queue %d (%s)' % (kind, idx, what))
@@ -92,6 +107,8 @@ def main():
             problems.append('the device did not work afterwards')
         if args.status != 0:
             problems.append('QEMU ended with status %d' % args.status)
+        if args.mode == 'qenable' and 'already enabled' not in qemu_log:
+            problems.append('QEMU did not refuse to enable the queue again')
     else:
         want = EXPECT[args.mode]
         if want is None:

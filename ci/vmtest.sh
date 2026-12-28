@@ -23,7 +23,9 @@ cd "$W" || exit 1
 
 dnf -y -q install iproute kmod gcc kernel-headers cpio gzip python3 \
     procps-ng dnf-plugins-core qemu-kvm-core >/dev/null || exit 1
-dnf -y -q --enablerepo=crb install glibc-static >/dev/null || exit 1
+dnf -y -q install epel-release >/dev/null || exit 1
+# libunwind is what libcare-ctl walks the stacks of the process with.
+dnf -y -q --enablerepo=crb install glibc-static libunwind >/dev/null || exit 1
 
 set -e
 # Either may be built into the runner's kernel.
@@ -156,6 +158,7 @@ run() {		# mode, patched (yes/no)
 	set -- --mode "$mode" --trace "$d/trace.txt" --mark "$mark" \
 	    --set-backend "$SET_BACKEND" --set-addr "$SET_ADDR" \
 	    --ram "$ram" --serial "$d/serial.log" --status $status \
+	    --qemu-out "$d/qemu.out" --qemu-log "$d/qemu.log" \
 	    $([ "$2" = yes ] && echo --patched)
 	python3 "$TOP/tests/host/judge.py" "$@"
 }
