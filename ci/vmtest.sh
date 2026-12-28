@@ -26,8 +26,15 @@ dnf -y -q install iproute kmod gcc kernel-headers cpio gzip python3 \
 dnf -y -q --enablerepo=crb install glibc-static >/dev/null || exit 1
 
 set -e
-modprobe tun
-modprobe vhost_net
+# Either may be built into the runner's kernel.
+modprobe tun 2>/dev/null || :
+modprobe vhost_net 2>/dev/null || :
+for m in net/tun:tun vhost-net:vhost-net kvm:kvm; do
+	if [ ! -e "/sys/class/misc/${m##*:}" ]; then
+		echo "the runner's kernel ($(uname -r)) has no ${m##*:}"
+		exit 1
+	fi
+done
 for m in net/tun:tun vhost-net:vhost-net kvm:kvm; do
 	node=/dev/${m%%:*}
 	if [ ! -c "$node" ]; then
@@ -41,8 +48,10 @@ ip link set $TAP up
 mountpoint -q $T || mount -t tracefs nodev $T
 gcc -o ioctls "$TOP/tests/host/ioctls.c"
 eval "$(./ioctls)"
-echo 0 >$T/events/kprobes/lp_vhost/enable 2>/dev/null || :
-echo '-:lp_vhost' >>$T/kprobe_events 2>/dev/null || :
+if [ -e $T/events/kprobes/lp_vhost ]; then
+	echo 0 >$T/events/kprobes/lp_vhost/enable
+	echo '-:lp_vhost' >>$T/kprobe_events
+fi
 echo 'p:lp_vhost vhost_net_ioctl cmd=$arg2:x32 w0=+u0($arg3):u32 w1=+u4($arg3):s32 q1=+u8($arg3):x64 q2=+u16($arg3):x64 q3=+u24($arg3):x64' \
     >>$T/kprobe_events
 echo "cmd == $SET_BACKEND || cmd == $SET_ADDR" \

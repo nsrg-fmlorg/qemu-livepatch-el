@@ -230,11 +230,11 @@ find_device(char *dev, size_t len)
 	if (d == NULL)
 		fail("%s: %m", PCI_DEVICES);
 	while ((de = readdir(d)) != NULL) {
-		if (de->d_name[0] == '.')
+		if (de->d_name[0] == '.' || strlen(de->d_name) >= len)
 			continue;
 		if (sysfs_hex(de->d_name, "vendor") == 0x1af4 &&
 		    sysfs_hex(de->d_name, "device") == MODERN_NET_ID) {
-			snprintf(dev, len, "%s", de->d_name);
+			strcpy(dev, de->d_name);
 			closedir(d);
 			return;
 		}
