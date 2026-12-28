@@ -46,7 +46,8 @@
 #define RXQ		0
 #define TXQ		1
 #define IDLEQ		3		/* TX of a second pair, never used */
-#define POOL_PAGES	512		/* to find adjacent pages in */
+#define HUGE		(2UL << 20)	/* a huge page of x86-64 */
+#define POOL_PAGES	(HUGE / PAGE)	/* to find adjacent pages in */
 #define LEGACY_MAX_NUM	1024		/* largest queue QEMU can have */
 #define FRAME_LEN	60		/* shortest Ethernet frame, no FCS */
 /* 4.1.2: a modern device has the ID 0x1040 plus its device type. */
@@ -80,6 +81,7 @@ static int		 has_ring_reset;
 static unsigned		 legacy_port;	/* BAR 0 of a transitional device */
 static uint8_t		*pool;
 static unsigned		 pool_next;
+static uint32_t		 net_features;	/* device features to ask for */
 
 static void
 say(const char *fmt, ...)
@@ -413,7 +415,7 @@ static void	reset_device(void);
 static void
 bring_up(enum ring_place tx_place)
 {
-	uint32_t hi, want;
+	uint32_t hi, lo, want;
 
 	reset_device();
 	w8(VIRTIO_PCI_COMMON_STATUS, VIRTIO_CONFIG_S_ACKNOWLEDGE);
@@ -429,8 +431,15 @@ bring_up(enum ring_place tx_place)
 	has_ring_reset = (hi >> (VIRTIO_F_RING_RESET - 32)) & 1;
 	if (has_ring_reset)
 		want |= 1U << (VIRTIO_F_RING_RESET - 32);
+	w32(VIRTIO_PCI_COMMON_DFSELECT, 0);
+	lo = r32(VIRTIO_PCI_COMMON_DF);
+	if ((lo & net_features) != net_features) {
+		say("vqtest: SKIP: device offers %#x, not %#x\n", lo,
+		    net_features);
+		done();
+	}
 	w32(VIRTIO_PCI_COMMON_GFSELECT, 0);
-	w32(VIRTIO_PCI_COMMON_GF, 0);
+	w32(VIRTIO_PCI_COMMON_GF, net_features);
 	w32(VIRTIO_PCI_COMMON_GFSELECT, 1);
 	w32(VIRTIO_PCI_COMMON_GF, want);
 
@@ -548,12 +557,19 @@ adjacent_pages(unsigned want)
 	unsigned i, run;
 
 	if (pool == NULL) {
-		pool = mmap(NULL, POOL_PAGES * PAGE, PROT_READ | PROT_WRITE,
-		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE,
-		    -1, 0);
+		/*
+		 * Single pages come in any order.  A huge page is one piece,
+		 * and the kernel gives one where it is asked to.
+		 */
+		pool = mmap(NULL, 2 * HUGE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (pool == MAP_FAILED)
 			fail("mmap: %m");
-		memset(pool, 0, POOL_PAGES * PAGE);
+		pool = (uint8_t *)(((uintptr_t)pool + HUGE - 1) & ~(HUGE - 1));
+		madvise(pool, HUGE, MADV_HUGEPAGE);
+		memset(pool, 0, HUGE);
+		if (mlock(pool, HUGE) == -1)
+			fail("mlock: %m");
 	}
 	first = 0;
 	run = 0;
@@ -699,6 +715,12 @@ main(void)
 	not_ram_gpa = strtoull(gpa, NULL, 0);
 	if (mode[0] == '\0' || not_ram_gpa == 0)
 		fail("vqmode= and vqgpa= are needed");
+
+	/* The device keeps its second pair of queues only for a driver
+	 * that takes VIRTIO_NET_F_MQ, which needs the control queue. */
+	if (strcmp(mode, "idlereset") == 0)
+		net_features = 1U << VIRTIO_NET_F_MQ |
+		    1U << VIRTIO_NET_F_CTRL_VQ;
 
 	alloc_memory();
 	attach();

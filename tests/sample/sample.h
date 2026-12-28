@@ -18,6 +18,7 @@ int	scale(int);
  */
 #ifdef INLINABLE
 int	total(struct box *) __attribute__((always_inline));
+int	outer(struct box *) __attribute__((noinline));
 #else
 int	total(struct box *) __attribute__((noinline));
 #endif

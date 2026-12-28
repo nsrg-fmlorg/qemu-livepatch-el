@@ -68,3 +68,11 @@ total(struct box *b)
 }
 
 #endif
+
+#ifdef INLINABLE
+int
+outer(struct box *b)
+{
+	return total(b);
+}
+#endif
