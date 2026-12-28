@@ -11,8 +11,11 @@
  * Register offsets and bits come from the kernel's uapi headers.  The order
  * of the initialization is the one of the virtio specification 1.2, section
  * 3.1.1, and the common configuration structure is that of section 4.1.4.3.
+ * The legacy registers and the layout of a legacy queue are the ones
+ * <linux/virtio_pci.h> and vring_size() of <linux/virtio_ring.h> describe.
  */
 
+#include <sys/io.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -42,9 +45,14 @@
 #define QSIZE		8		/* entries in each ring */
 #define RXQ		0
 #define TXQ		1
+#define IDLEQ		3		/* TX of a second pair, never used */
+#define POOL_PAGES	512		/* to find adjacent pages in */
+#define LEGACY_MAX_NUM	1024		/* largest queue QEMU can have */
 #define FRAME_LEN	60		/* shortest Ethernet frame, no FCS */
 /* 4.1.2: a modern device has the ID 0x1040 plus its device type. */
 #define MODERN_NET_ID	(0x1040 + VIRTIO_ID_NET)
+/* 4.1.2.1: a transitional network device has the ID 0x1000. */
+#define TRANS_NET_ID	0x1000
 
 /* Where a ring lives: in our memory, at address 0, or outside guest RAM. */
 enum ring_place {
@@ -69,6 +77,9 @@ static uint8_t		*frame;
 static uint64_t		 frame_gpa;
 static uint64_t		 not_ram_gpa;
 static int		 has_ring_reset;
+static unsigned		 legacy_port;	/* BAR 0 of a transitional device */
+static uint8_t		*pool;
+static unsigned		 pool_next;
 
 static void
 say(const char *fmt, ...)
@@ -233,13 +244,36 @@ find_device(char *dev, size_t len)
 		if (de->d_name[0] == '.' || strlen(de->d_name) >= len)
 			continue;
 		if (sysfs_hex(de->d_name, "vendor") == 0x1af4 &&
-		    sysfs_hex(de->d_name, "device") == MODERN_NET_ID) {
+		    (sysfs_hex(de->d_name, "device") == MODERN_NET_ID ||
+		    sysfs_hex(de->d_name, "device") == TRANS_NET_ID)) {
 			strcpy(dev, de->d_name);
 			closedir(d);
 			return;
 		}
 	}
-	fail("no modern virtio-net device");
+	fail("no virtio-net device");
+}
+
+/* The I/O ports of BAR 0, where a transitional device has them. */
+static unsigned
+io_bar0(const char *dev)
+{
+	char path[512];
+	unsigned long long start, end, flags;
+	FILE *f;
+	int n;
+
+	snprintf(path, sizeof(path), PCI_DEVICES "/%s/resource", dev);
+	f = fopen(path, "r");
+	if (f == NULL)
+		return 0;
+	n = fscanf(f, "%llx %llx %llx", &start, &end, &flags);
+	fclose(f);
+	/* include/linux/ioport.h: IORESOURCE_IO is 0x100. */
+	if (n != 3 || !(flags & 0x100) || start == 0 || end > 0xffff ||
+	    end < start + VIRTIO_PCI_STATUS)
+		return 0;
+	return start;
 }
 
 static void *
@@ -290,7 +324,7 @@ attach(void)
 	fd = open(path, O_RDWR);
 	if (fd == -1)
 		fail("%s: %m", path);
-	cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+	cmd = PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
 	if (pwrite(fd, &cmd, sizeof(cmd), PCI_COMMAND) != sizeof(cmd))
 		fail("PCI command: %m");
 	if (pread(fd, cfg, sizeof(cfg), 0) != sizeof(cfg))
@@ -329,6 +363,18 @@ attach(void)
 	}
 	if (common == NULL || notify == NULL)
 		fail("device has no common or notify structure");
+	legacy_port = io_bar0(dev);
+}
+
+static void
+enable_at(unsigned n, uint64_t desc, uint64_t avail, uint64_t used)
+{
+	w16(VIRTIO_PCI_COMMON_Q_SELECT, n);
+	w16(VIRTIO_PCI_COMMON_Q_SIZE, QSIZE);
+	w64(VIRTIO_PCI_COMMON_Q_DESCLO, VIRTIO_PCI_COMMON_Q_DESCHI, desc);
+	w64(VIRTIO_PCI_COMMON_Q_AVAILLO, VIRTIO_PCI_COMMON_Q_AVAILHI, avail);
+	w64(VIRTIO_PCI_COMMON_Q_USEDLO, VIRTIO_PCI_COMMON_Q_USEDHI, used);
+	w16(VIRTIO_PCI_COMMON_Q_ENABLE, 1);
 }
 
 static void
@@ -357,27 +403,19 @@ set_queue(unsigned n, enum ring_place place)
 	}
 
 	w16(VIRTIO_PCI_COMMON_Q_SELECT, n);
-	w16(VIRTIO_PCI_COMMON_Q_SIZE, QSIZE);
-	w64(VIRTIO_PCI_COMMON_Q_DESCLO, VIRTIO_PCI_COMMON_Q_DESCHI, desc);
-	w64(VIRTIO_PCI_COMMON_Q_AVAILLO, VIRTIO_PCI_COMMON_Q_AVAILHI, avail);
-	w64(VIRTIO_PCI_COMMON_Q_USEDLO, VIRTIO_PCI_COMMON_Q_USEDHI, used);
 	q->notify_off = r16(VIRTIO_PCI_COMMON_Q_NOFF);
-	w16(VIRTIO_PCI_COMMON_Q_ENABLE, 1);
+	enable_at(n, desc, avail, used);
 }
+
+static void	reset_device(void);
 
 /* 3.1.1, steps 1 to 8. */
 static void
 bring_up(enum ring_place tx_place)
 {
 	uint32_t hi, want;
-	int i;
 
-	w8(VIRTIO_PCI_COMMON_STATUS, 0);
-	for (i = 0; r8(VIRTIO_PCI_COMMON_STATUS) != 0; i++) {
-		if (i == 1000)
-			fail("device does not reset");
-		usleep(1000);
-	}
+	reset_device();
 	w8(VIRTIO_PCI_COMMON_STATUS, VIRTIO_CONFIG_S_ACKNOWLEDGE);
 	w8(VIRTIO_PCI_COMMON_STATUS,
 	    VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER);
@@ -466,21 +504,113 @@ line_waiting(void)
 }
 
 static void
-reset_tx_queue(void)
+reset_queue(unsigned n)
 {
 	int i;
 
-	if (!has_ring_reset) {
-		say("vqtest: SKIP: device does not offer VIRTIO_F_RING_RESET\n");
-		done();
-	}
-	w16(VIRTIO_PCI_COMMON_Q_SELECT, TXQ);
+	w16(VIRTIO_PCI_COMMON_Q_SELECT, n);
 	w16(VIRTIO_PCI_COMMON_Q_RESET, 1);
 	for (i = 0; r16(VIRTIO_PCI_COMMON_Q_ENABLE) != 0; i++) {
 		if (i == 1000)
 			fail("queue does not reset");
 		usleep(1000);
 	}
+}
+
+static void
+reset_tx_queue(void)
+{
+	if (!has_ring_reset) {
+		say("vqtest: SKIP: device does not offer VIRTIO_F_RING_RESET\n");
+		done();
+	}
+	reset_queue(TXQ);
+}
+
+static void
+reset_device(void)
+{
+	int i;
+
+	w8(VIRTIO_PCI_COMMON_STATUS, 0);
+	for (i = 0; r8(VIRTIO_PCI_COMMON_STATUS) != 0; i++) {
+		if (i == 1000)
+			fail("device does not reset");
+		usleep(1000);
+	}
+}
+
+/* The address of this many pages of ours that lie next to each other. */
+static uint64_t
+adjacent_pages(unsigned want)
+{
+	uint64_t first, gpa;
+	unsigned i, run;
+
+	if (pool == NULL) {
+		pool = mmap(NULL, POOL_PAGES * PAGE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE,
+		    -1, 0);
+		if (pool == MAP_FAILED)
+			fail("mmap: %m");
+		memset(pool, 0, POOL_PAGES * PAGE);
+	}
+	first = 0;
+	run = 0;
+	for (i = pool_next; i < POOL_PAGES; i++) {
+		gpa = gpa_of(pool + i * PAGE);
+		if (run == 0 || gpa != first + run * PAGE) {
+			first = gpa;
+			run = 0;
+		}
+		if (++run == want) {
+			pool_next = i + 1;
+			return first;
+		}
+	}
+	fail("no %u adjacent pages", want);
+	return 0;
+}
+
+/* A legacy queue: one piece of memory, named by its page number. */
+static void
+legacy_queue(unsigned n)
+{
+	uint64_t gpa;
+	unsigned num, pages;
+
+	outw(n, legacy_port + VIRTIO_PCI_QUEUE_SEL);
+	num = inw(legacy_port + VIRTIO_PCI_QUEUE_NUM);
+	if (num == 0 || num > LEGACY_MAX_NUM)
+		fail("legacy queue %u has %u entries", n, num);
+	pages = (vring_size(num, VIRTIO_PCI_VRING_ALIGN) + PAGE - 1) / PAGE;
+	gpa = adjacent_pages(pages);
+	if (gpa >> VIRTIO_PCI_QUEUE_ADDR_SHIFT > UINT32_MAX)
+		fail("legacy queue %u is too high in memory", n);
+	outl(gpa >> VIRTIO_PCI_QUEUE_ADDR_SHIFT,
+	    legacy_port + VIRTIO_PCI_QUEUE_PFN);
+}
+
+/* Bring the device up through the registers of before virtio 1.0. */
+static void
+legacy_bring_up(void)
+{
+	if (legacy_port == 0) {
+		say("vqtest: SKIP: device has no legacy registers\n");
+		done();
+	}
+	if (iopl(3) == -1)
+		fail("iopl: %m");
+	outb(0, legacy_port + VIRTIO_PCI_STATUS);
+	outb(VIRTIO_CONFIG_S_ACKNOWLEDGE, legacy_port + VIRTIO_PCI_STATUS);
+	outb(VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER,
+	    legacy_port + VIRTIO_PCI_STATUS);
+	outl(0, legacy_port + VIRTIO_PCI_GUEST_FEATURES);
+	legacy_queue(RXQ);
+	legacy_queue(TXQ);
+	outb(VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER |
+	    VIRTIO_CONFIG_S_DRIVER_OK, legacy_port + VIRTIO_PCI_STATUS);
+	usleep(100000);
 }
 
 static void
@@ -500,10 +630,31 @@ misbehave(const char *mode)
 	} else if (strcmp(mode, "qenable") == 0) {
 		/* Enable the running queue again, with rings outside RAM. */
 		set_queue(TXQ, RINGS_NOT_RAM);
+	} else if (strcmp(mode, "legacy") == 0) {
+		/*
+		 * Set the queues up the legacy way, which leaves them
+		 * disabled in the modern registers, and enable TX there.
+		 */
+		legacy_bring_up();
+		set_queue(TXQ, RINGS_OURS);
+	} else if (strcmp(mode, "idlereset") == 0) {
+		/*
+		 * With the device stopped, give a queue that never ran its
+		 * rings and reset it.
+		 */
+		reset_device();
+		w16(VIRTIO_PCI_COMMON_Q_SELECT, IDLEQ);
+		if (r16(VIRTIO_PCI_COMMON_Q_SIZE) == 0) {
+			say("vqtest: SKIP: device has no queue %d\n", IDLEQ);
+			done();
+		}
+		enable_at(IDLEQ, queues[TXQ].desc_gpa, queues[TXQ].avail_gpa,
+		    queues[TXQ].used_gpa);
+		reset_queue(IDLEQ);
 	} else if (strcmp(mode, "none") != 0) {
 		fail("unknown vqmode %s", mode);
 	}
-	if (strcmp(mode, "none") != 0)
+	if (strcmp(mode, "none") != 0 && strcmp(mode, "idlereset") != 0)
 		kick(TXQ);
 	usleep(300000);
 }

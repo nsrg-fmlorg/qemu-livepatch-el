@@ -20,6 +20,15 @@
 #   RESTART  "Error when restarting the queue" from an unpatched QEMU, and
 #            the guest error about the enabled queue from a patched one.
 #
+# Two modes are about QEMU's own bookkeeping.  Enabling, through the modern
+# registers, a queue that was set up through the legacy ones restarts a
+# running queue as well (RESTART); a patched QEMU refuses with the same
+# words and leaves the queue running.  Resetting a queue that never ran,
+# while the device is stopped, makes an unpatched QEMU unmap what it never
+# mapped:
+#
+#   CRASH    QEMU did not end with status 0.
+#
 # An unpatched QEMU has to show the one the mode is known to cause, or the
 # test proves nothing; a patched one must show none and go on working.
 #
@@ -29,7 +38,8 @@ import re
 import sys
 
 EXPECT = {'cold': 'STALE', 'qreset': 'STALE', 'bounce': 'NOT-RAM',
-          'qenable': 'RESTART', 'none': None, 'migrate': None}
+          'qenable': 'RESTART', 'legacy': 'RESTART', 'idlereset': 'CRASH',
+          'none': None, 'migrate': None}
 
 FIELD = re.compile(r'(\w+)=(\S+)')
 
@@ -87,8 +97,13 @@ def main():
         qemu_out = f.read()
     with open(args.qemu_log, errors='replace') as f:
         qemu_log = f.read()
-    if args.mode == 'qenable' and 'Error when restarting' in qemu_out:
+    restarted = 'Error when restarting' in qemu_out
+    if args.mode == 'qenable' and restarted:
         found.append(('RESTART', 1, 'QEMU restarted the running queue'))
+    if args.mode == 'legacy' and restarted and not args.patched:
+        found.append(('RESTART', 1, 'QEMU restarted the running queue'))
+    if args.mode == 'idlereset' and args.status != 0 and not args.patched:
+        found.append(('CRASH', 3, 'status %d' % args.status))
     kinds = sorted(set(k for k, _, _ in found))
     for kind, idx, what in found:
         print('  %s on queue %d (%s)' % (kind, idx, what))
@@ -109,6 +124,9 @@ def main():
         for p in problems:
             print('  FAIL: ' + p)
         sys.exit(1 if problems else 0)
+    if args.mode == 'idlereset' and not args.patched and 'CRASH' in kinds:
+        # It died in phase B; there is nothing more to ask of it.
+        sys.exit(0)
     if 'A: ok' not in serial:
         problems.append('the guest did not get through phase A')
     if 'SKIP' in serial:
@@ -122,6 +140,8 @@ def main():
             problems.append('QEMU ended with status %d' % args.status)
         if args.mode == 'qenable' and 'already enabled' not in qemu_log:
             problems.append('QEMU did not refuse to enable the queue again')
+        if args.mode == 'legacy' and not restarted:
+            problems.append('QEMU did not refuse to start the running queue')
     else:
         want = EXPECT[args.mode]
         if want is None:

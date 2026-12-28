@@ -22,6 +22,19 @@ S=$TOP/tests/sample
 clang $CFLAGS -flto=thin -fuse-ld=lld -pie -Wl,--export-dynamic \
     -Wl,--build-id=sha1 -o sample.debug "$S/main.c" "$S/lib.c"
 strip -o sample sample.debug
+
+# The check build.sh relies on has to see an inlined copy, and has to pass
+# the sample as it is built above.
+dnf -y -q install gdb llvm >/dev/null
+clang $CFLAGS -DINLINABLE -flto=thin -fuse-ld=lld -pie -o inlined.debug \
+    "$S/main.c" "$S/lib.c"
+if sh "$TOP/ci/checkfuncs.sh" inlined.debug total >inlined.log 2>&1; then
+	cat inlined.log
+	echo "FAIL: checkfuncs.sh does not see that total() was inlined"
+	exit 1
+fi
+grep FAIL inlined.log
+sh "$TOP/ci/checkfuncs.sh" sample.debug total
 clang $CFLAGS -DPATCHED -ffunction-sections -fdata-sections \
     -fno-omit-frame-pointer -c -o lib.patched.o "$S/lib.c"
 

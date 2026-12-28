@@ -20,7 +20,7 @@ cd "$W"
 sh "$TOP/ci/libcare.sh" "$W/libcare"
 PATH=$W/libcare/src:$PATH
 
-dnf -y -q install dnf-plugins-core rpm-build gdb patch >/dev/null
+dnf -y -q install dnf-plugins-core rpm-build gdb llvm patch >/dev/null
 dnf -y -q install qemu-kvm-core >/dev/null
 dnf -y -q debuginfo-install qemu-kvm-core >/dev/null
 NVR=$(rpm -q --qf '%{VERSION}-%{RELEASE}' qemu-kvm-core)
@@ -29,24 +29,12 @@ DBG=$(find /usr/lib/debug -name "qemu-kvm-$NVR*.debug" | head -1)
 BUILDID=$(eu-readelf -n $QEMU | sed -n 's/.*Build ID: //p')
 echo "qemu-kvm $NVR, build id $BUILDID"
 test -n "$DBG"
+if [ "$(eu-readelf -n "$DBG" | sed -n 's/.*Build ID: //p')" != "$BUILDID" ]; then
+	echo "FAIL: $DBG is not the debuginfo of $QEMU"
+	exit 1
+fi
 
-# An inlined copy of a changed function is a place the patch has to reach
-# too.  gdb lists every place a function's code was put, with the function
-# around it.
-status=0
-for f in $FUNCS; do
-	gdb -q -batch -ex "break $f" -ex "info breakpoints" "$DBG" 2>/dev/null |
-	    sed -n 's/.* in \([A-Za-z0-9_.]*\) at .*/\1/p' | sort -u >where.txt
-	for g in $(cat where.txt); do
-		g=${g%%.llvm.*}
-		if ! echo "$FUNCS" | grep -q -x "$g"; then
-			echo "FAIL: $f is inlined into $g"
-			status=1
-		fi
-	done
-	echo "$f: $(tr '\n' ' ' <where.txt)"
-done
-[ $status = 0 ]
+sh "$TOP/ci/checkfuncs.sh" "$DBG" $FUNCS
 
 dnf -q download --source qemu-kvm
 ls qemu-kvm-"$NVR"*.src.rpm

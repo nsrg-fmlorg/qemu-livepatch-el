@@ -13,6 +13,7 @@ TOP=$(cd "$(dirname "$0")/.." && pwd)
 W=${1:-/tmp/vmtest}
 OUT=${2:-/tmp/out}
 TAP=lptap0
+TAPMQ=lptap1			# for the device with two pairs of queues
 RAM_MB=512
 NOT_RAM=0x30000000		# above the RAM of the guest, below any device
 T=/sys/kernel/tracing
@@ -46,6 +47,8 @@ for m in net/tun:tun vhost-net:vhost-net kvm:kvm; do
 done
 ip tuntap add dev $TAP mode tap 2>/dev/null || :
 ip link set $TAP up
+ip tuntap add dev $TAPMQ mode tap multi_queue 2>/dev/null || :
+ip link set $TAPMQ up
 
 mountpoint -q $T || mount -t tracefs nodev $T
 gcc -o ioctls "$TOP/tests/host/ioctls.c"
@@ -100,13 +103,24 @@ run() {		# mode, patched (yes/no)
 	cat "$d/vm.out" >"$d/serial.log" &
 	reader=$!
 	echo >$T/trace
+	netdev="tap,id=n0,ifname=$TAP,script=no,downscript=no,vhost=on"
+	device="virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,romfile="
+	case $mode in
+	legacy)
+		# Both sets of registers.
+		device="$device,disable-legacy=off,disable-modern=off" ;;
+	idlereset)
+		netdev="tap,id=n0,ifname=$TAPMQ,script=no,downscript=no,vhost=on,queues=2"
+		device="$device,disable-legacy=on,mq=on" ;;
+	*)
+		device="$device,disable-legacy=on" ;;
+	esac
 
 	$QEMU -enable-kvm -M q35 -cpu host -m $RAM_MB -smp 1 -nodefaults \
 	    -display none -no-reboot -kernel "$VMLINUZ" -initrd initrd.gz \
 	    -append "console=ttyS0 rdinit=/init panic=-1 vqmode=$mode vqgpa=$NOT_RAM" \
 	    -chardev pipe,id=ser,path="$d/vm" -serial chardev:ser \
-	    -netdev tap,id=n0,ifname=$TAP,script=no,downscript=no,vhost=on \
-	    -device virtio-net-pci,netdev=n0,disable-legacy=on,mac=52:54:00:12:34:56,romfile= \
+	    -netdev "$netdev" -device "$device" \
 	    -qmp unix:"$d/qmp",server=on,wait=off \
 	    -d guest_errors -D "$d/qemu.log" >"$d/qemu.out" 2>&1 &
 	pid=$!
@@ -186,7 +200,7 @@ run() {		# mode, patched (yes/no)
 }
 
 result=0
-for mode in none migrate cold qreset bounce qenable; do
+for mode in none migrate cold qreset bounce qenable legacy idlereset; do
 	for patched in no yes; do
 		echo "== $mode, patched: $patched"
 		if run $mode $patched; then
@@ -200,5 +214,6 @@ done
 echo 0 >$T/events/kprobes/lp_vhost/enable
 echo '-:lp_vhost' >>$T/kprobe_events
 ip link del $TAP 2>/dev/null
+ip link del $TAPMQ 2>/dev/null
 [ $result = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
 exit $result
