@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+#
+# Decide from what the host kernel saw whether QEMU handed vhost-net a ring
+# it must not have.
+#
+# The trace is a kprobe on vhost_net_ioctl() that records the command and
+# the start of its argument.  Two things are looked for after the guest was
+# told to misbehave:
+#
+#   STALE    VHOST_NET_SET_BACKEND attaches a queue that got no
+#            VHOST_SET_VRING_ADDR since it was last detached: the kernel
+#            goes on with the rings of the previous run.
+#   NOT-RAM  VHOST_SET_VRING_ADDR passes an address outside the mapping of
+#            guest RAM: a bounce buffer on QEMU's heap.
+#
+# An unpatched QEMU has to show the one the mode is known to cause, or the
+# test proves nothing; a patched one must show neither and go on working.
+#
+
+import argparse
+import re
+import sys
+
+EXPECT = {'cold': 'STALE', 'qreset': 'STALE', 'bounce': 'NOT-RAM',
+          'qenable': 'NOT-RAM', 'none': None}
+
+FIELD = re.compile(r'(\w+)=(\S+)')
+
+
+def findings(trace, mark, set_backend, set_addr, ram):
+    fresh = {}
+    found = []
+    for n, line in enumerate(trace):
+        if 'lp_vhost:' not in line:
+            continue
+        f = dict(FIELD.findall(line.split('lp_vhost:', 1)[1]))
+        cmd = int(f['cmd'], 16)
+        idx = int(f['w0'])
+        if cmd == set_addr:
+            fresh[idx] = True
+            for name in ('q1', 'q2', 'q3'):
+                addr = int(f[name], 16)
+                if not ram[0] <= addr < ram[1] and n >= mark:
+                    found.append(('NOT-RAM', idx, '%#x' % addr))
+        elif cmd == set_backend:
+            if int(f['w1']) < 0:
+                fresh[idx] = False
+            elif not fresh.get(idx) and n >= mark:
+                found.append(('STALE', idx, 'fd %s' % f['w1']))
+    return found
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--mode', required=True, choices=sorted(EXPECT))
+    ap.add_argument('--patched', action='store_true')
+    ap.add_argument('--trace', required=True)
+    ap.add_argument('--mark', type=int, required=True,
+                    help='lines of the trace before the guest was let go')
+    ap.add_argument('--set-backend', type=lambda s: int(s, 0), required=True)
+    ap.add_argument('--set-addr', type=lambda s: int(s, 0), required=True)
+    ap.add_argument('--ram', required=True, help='START-END of guest RAM')
+    ap.add_argument('--serial', required=True)
+    ap.add_argument('--status', type=int, required=True)
+    args = ap.parse_args()
+
+    ram = [int(x, 16) for x in args.ram.split('-')]
+    with open(args.trace) as f:
+        trace = [l for l in f if not l.startswith('#')]
+    with open(args.serial, errors='replace') as f:
+        serial = f.read()
+
+    seen = sum(1 for l in trace if 'lp_vhost:' in l)
+    found = findings(trace, args.mark, args.set_backend, args.set_addr, ram)
+    kinds = sorted(set(k for k, _, _ in found))
+    for kind, idx, what in found:
+        print('  %s on queue %d (%s)' % (kind, idx, what))
+    print('  %d ioctls traced, guest: %s' %
+          (seen, ', '.join(re.findall(r'vqtest: (.*)', serial)) or 'silent'))
+
+    problems = []
+    if seen == 0:
+        problems.append('the trace is empty')
+    if 'A: ok' not in serial:
+        problems.append('the guest did not get through phase A')
+    if 'SKIP' in serial:
+        problems.append('the guest skipped the mode')
+    if args.patched:
+        if found:
+            problems.append('a patched QEMU still shows ' + ', '.join(kinds))
+        if 'C: ok' not in serial:
+            problems.append('the device did not work afterwards')
+        if args.status != 0:
+            problems.append('QEMU ended with status %d' % args.status)
+    else:
+        want = EXPECT[args.mode]
+        if want is None:
+            if found:
+                problems.append('unexpected ' + ', '.join(kinds))
+        elif want not in kinds:
+            problems.append('an unpatched QEMU does not show %s, so this '
+                            'mode tests nothing' % want)
+
+    for p in problems:
+        print('  FAIL: ' + p)
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == '__main__':
+    main()
