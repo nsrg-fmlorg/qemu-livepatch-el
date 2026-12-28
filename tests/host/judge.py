@@ -29,7 +29,7 @@ import re
 import sys
 
 EXPECT = {'cold': 'STALE', 'qreset': 'STALE', 'bounce': 'NOT-RAM',
-          'qenable': 'RESTART', 'none': None}
+          'qenable': 'RESTART', 'none': None, 'migrate': None}
 
 FIELD = re.compile(r'(\w+)=(\S+)')
 
@@ -71,6 +71,8 @@ def main():
     ap.add_argument('--status', type=int, required=True)
     ap.add_argument('--qemu-out', required=True)
     ap.add_argument('--qemu-log', required=True)
+    ap.add_argument('--migrated', default='',
+                    help='how the migration ended, in mode migrate')
     args = ap.parse_args()
 
     ram = [int(x, 16) for x in args.ram.split('-')]
@@ -96,6 +98,17 @@ def main():
     problems = []
     if seen == 0:
         problems.append('the trace is empty')
+    if args.mode == 'migrate':
+        # The guest is left sending and ends with the migration.
+        if args.migrated != 'completed':
+            problems.append('the migration ended as "%s"' % args.migrated)
+        if found:
+            problems.append('unexpected ' + ', '.join(kinds))
+        if args.status != 0:
+            problems.append('QEMU ended with status %d' % args.status)
+        for p in problems:
+            print('  FAIL: ' + p)
+        sys.exit(1 if problems else 0)
     if 'A: ok' not in serial:
         problems.append('the guest did not get through phase A')
     if 'SKIP' in serial:

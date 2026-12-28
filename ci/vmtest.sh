@@ -107,6 +107,7 @@ run() {		# mode, patched (yes/no)
 	    -chardev pipe,id=ser,path="$d/vm" -serial chardev:ser \
 	    -netdev tap,id=n0,ifname=$TAP,script=no,downscript=no,vhost=on \
 	    -device virtio-net-pci,netdev=n0,disable-legacy=on,mac=52:54:00:12:34:56,romfile= \
+	    -qmp unix:"$d/qmp",server=on,wait=off \
 	    -d guest_errors -D "$d/qemu.log" >"$d/qemu.out" 2>&1 &
 	pid=$!
 
@@ -136,9 +137,29 @@ run() {		# mode, patched (yes/no)
 		# Let the guest send through the patched code for a while.
 		sleep 1
 	fi
+	if [ "$2" = yes ] && [ "$mode" = none ]; then
+		# Out and in again, with the guest still sending.
+		if ! "$OUT/libcare-ctl" -v unpatch -p $pid -i c137688 \
+		    >"$d/unpatch.log" 2>&1 ||
+		    ! "$OUT/libcare-ctl" -v patch -p $pid "$KPATCH" \
+		    >"$d/patch2.log" 2>&1; then
+			echo "  FAIL: unpatch and patch again"
+			tail -20 "$d/unpatch.log" "$d/patch2.log"
+			kill $pid $reader 2>/dev/null
+			return 1
+		fi
+		echo "  taken out and put in again"
+		sleep 1
+	fi
 
 	mark=$(grep -vc '^#' $T/trace)
-	echo go >"$d/vm.in"
+	migrated=
+	if [ "$mode" = migrate ]; then
+		migrated=$(python3 "$TOP/tests/host/migrate.py" "$d/qmp" 2>&1)
+		echo "  migration: $migrated"
+	else
+		echo go >"$d/vm.in"
+	fi
 	n=0
 	while kill -0 $pid 2>/dev/null && [ $n -lt 300 ]; do
 		n=$((n + 1))
@@ -159,12 +180,13 @@ run() {		# mode, patched (yes/no)
 	    --set-backend "$SET_BACKEND" --set-addr "$SET_ADDR" \
 	    --ram "$ram" --serial "$d/serial.log" --status $status \
 	    --qemu-out "$d/qemu.out" --qemu-log "$d/qemu.log" \
+	    --migrated "$migrated" \
 	    $([ "$2" = yes ] && echo --patched)
 	python3 "$TOP/tests/host/judge.py" "$@"
 }
 
 result=0
-for mode in none cold qreset bounce qenable; do
+for mode in none migrate cold qreset bounce qenable; do
 	for patched in no yes; do
 		echo "== $mode, patched: $patched"
 		if run $mode $patched; then
