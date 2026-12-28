@@ -387,6 +387,10 @@ def write_elf(path, linker, entries):
         rela_info += RELA.pack(base + 24, (index['kstr'] << 32) | R_X86_64_64,
                                add(kstr, name + '.kpatch'))
 
+    # object_unapply_patch() reads the entries back from the process and
+    # stops at one that is all zero (is_end_info() in kpatch_file.h).
+    info += KPATCH_INFO.pack(0, 0, 0, 0, 0, 0, 0)
+
     symtab = b''.join(SYM.pack(*s) for s in syms)
 
     # name, type, flags, addr, data, link, info, align, entsize
