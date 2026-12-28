@@ -1,0 +1,35 @@
+name: survey
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: survey-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  survey:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        el: [9, 10]
+    container:
+      image: almalinux:${{ matrix.el }}
+    steps:
+      - name: Checkout
+        run: |
+          dnf -y -q install git-core >/dev/null
+          git clone -q --depth 1 -b "${GITHUB_REF_NAME}" \
+              "https://github.com/${GITHUB_REPOSITORY}.git" /w
+      - name: Survey
+        run: sh /w/ci/survey.sh /tmp/survey
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: survey-el${{ matrix.el }}
+          path: |
+            /tmp/survey/files
+            /tmp/survey/*.log
+          retention-days: 7
