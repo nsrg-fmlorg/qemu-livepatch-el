@@ -11,4 +11,8 @@ struct box {
 };
 
 int	scale(int);
-int	total(struct box *);
+/*
+ * Not inlined, or LTO would put the only copy of it into main() and there
+ * would be no function to replace.  build.sh checks qemu-kvm for the same.
+ */
+int	total(struct box *) __attribute__((noinline));
