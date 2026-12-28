@@ -193,13 +193,15 @@ class Linker:
         self.note('take  %-40s %#7x +%#x', sec.name, off, sec.size)
         return off
 
-    def symbol_at(self, obj, shndx, offset):
-        """The object or function that covers an offset of a section."""
-        for sym in obj.symbols:
-            if (sym.shndx == shndx and sym.type in (STT_OBJECT, STT_FUNC) and
-                    sym.value <= offset < sym.value + max(sym.size, 1)):
-                return sym
-        return None
+    def only_symbol(self, obj, shndx):
+        """The one variable a section holds, as -fdata-sections makes them."""
+        found = [sym for sym in obj.symbols
+                 if sym.shndx == shndx and sym.type == STT_OBJECT]
+        sec = obj.sections[shndx]
+        if len(found) != 1 or found[0].value != 0 or found[0].size != sec.size:
+            raise Fatal('%s: cannot tell which variable a reference to '
+                        'section %s means' % (obj.path, sec.name))
+        return found[0]
 
     def bind_orig(self, name, want_type, size=None):
         sym = self.orig.find(name, want_type)
@@ -240,13 +242,11 @@ class Linker:
         sec = obj.sections[sym.shndx]
         value = sym.value
         if sym.type == STT_SECTION and sec.flags & SHF_WRITE:
-            # A reference to a static variable by way of its section.
-            inner = self.symbol_at(obj, sym.shndx, addend)
-            if inner is None:
-                raise Fatal('%s: nothing named at %s+%#x' %
-                            (obj.path, sec.name, addend))
-            addend -= inner.value
-            sym, value = inner, inner.value
+            # A reference to a static variable by way of its section.  The
+            # addend of a PC-relative reference is not an offset into the
+            # section, so the variable has to be the only one there.
+            sym = self.only_symbol(obj, sym.shndx)
+            value = 0
 
         if sec.flags & SHF_EXECINSTR:
             # Static functions are always taken anew: LTO may have changed
