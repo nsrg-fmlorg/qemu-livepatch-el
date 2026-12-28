@@ -28,7 +28,7 @@ QEMU=/usr/libexec/qemu-kvm
 section "binary"
 ls -l $QEMU
 eu-readelf -n $QEMU | grep -E 'Build ID|annobin' | head -3
-readelf -p .comment $QEMU 2>/dev/null | head -8
+readelf -p .comment "$QEMU" 2>&1 | head -8
 readelf -h $QEMU | grep -E 'Type|Entry'
 readelf -d $QEMU | grep -E 'FLAGS|BIND_NOW' | head
 readelf -S -W $QEMU | grep -E ' \.(text|plt|plt\.sec|got|got\.plt|data|bss|rela\.[a-z]+) '
@@ -42,13 +42,14 @@ rpm -i --define "_topdir $OUT/rpmbuild" *.src.rpm 2>/dev/null
 SPEC=$OUT/rpmbuild/SPECS/qemu-kvm.spec
 grep -n -i -E 'toolchain|lto|safe-stack|cfi|^%global.*(cc|clang)|--cc=|--extra-cflags|--disable-pie|--enable-pie|-Wl,' \
     "$SPEC" | head -40
+sed -n '15,45p' "$SPEC"
 
 section "prep"
 rpmbuild --define "_topdir $OUT/rpmbuild" --nodeps -bp "$SPEC" \
     >"$OUT/prep.log" 2>&1
 echo "rpmbuild -bp: $?"
 tail -3 "$OUT/prep.log"
-SRC=$(find "$OUT/rpmbuild/BUILD" -maxdepth 3 -name vhost_net.c -path '*hw/net*' \
+SRC=$(find "$OUT/rpmbuild/BUILD" -name vhost_net.c -path '*/hw/net/*' \
     | head -1 | sed 's,/hw/net/vhost_net.c,,')
 echo "source tree: $SRC"
 cat "$SRC/VERSION"
@@ -69,12 +70,15 @@ section "struct layout (debuginfo)"
 dnf -y -q debuginfo-install qemu-kvm-core >/dev/null 2>&1
 DBG=$(find /usr/lib/debug -name 'qemu-kvm*.debug' | head -1)
 echo "debuginfo: $DBG"
-for s in vhost_virtqueue vhost_net vhost_dev VirtIOPCIQueue; do
-	pahole -C $s "$DBG" 2>&1 | head -80
+dnf -y -q install gdb-minimal >/dev/null 2>&1 || dnf -y -q install gdb >/dev/null 2>&1
+GDB=$(command -v gdb || echo /usr/libexec/gdb)
+for s in vhost_virtqueue vhost_net VirtIOPCIQueue; do
+	"$GDB" -q -batch -ex "ptype /o struct $s" "$DBG" 2>&1 | head -60
 done
+readelf --debug-dump=info "$DBG" 2>/dev/null | grep -m3 DW_AT_producer
 
 section "symbols the fixes touch"
-nm "$DBG" 2>/dev/null | grep -E ' (vhost_memory_map|vhost_vrings_map|vhost_vrings_unmap|vhost_virtqueue_start|do_vhost_virtqueue_stop|vhost_virtqueue_stop|vhost_dev_set_log|vhost_verify_ring_mappings|vhost_net_virtqueue_restart|vhost_net_virtqueue_reset|virtio_pci_common_write|virtio_queue_enabled|virtio_queue_enabled_legacy|memory_region_from_host|vhost_dev_start|vhost_dev_stop)(\.[a-z0-9.]+)?$'
+nm -S "$DBG" 2>/dev/null | grep -E ' [tT] (vhost_memory_map|vhost_vrings_map|vhost_vrings_unmap|vhost_virtqueue_start|do_vhost_virtqueue_stop|vhost_virtqueue_stop|vhost_dev_set_log|vhost_verify_ring_mappings|vhost_net_virtqueue_restart|vhost_net_virtqueue_reset|virtio_pci_common_write|virtio_queue_enabled|virtio_queue_enabled_legacy|memory_region_from_host|vhost_dev_start|vhost_dev_stop)(\.[a-z0-9.]+)?$'
 
 mkdir -p "$OUT/files"
 for f in hw/virtio/vhost.c hw/net/vhost_net.c hw/virtio/virtio-pci.c \
@@ -89,9 +93,9 @@ section "libcareplus"
 cd "$OUT" || exit 1
 git clone -q https://github.com/openeuler-mirror/libcareplus.git
 git -C libcareplus log -1 --format='%H %cs'
-dnf -y -q install elfutils-libelf-devel libunwind-devel >/dev/null 2>&1 ||
-    dnf -y -q --enablerepo=crb install elfutils-libelf-devel libunwind-devel \
-    >/dev/null 2>&1
+dnf -y -q install elfutils-libelf-devel elfutils-devel >/dev/null 2>&1
+dnf -y -q install epel-release >/dev/null 2>&1
+dnf -y -q --enablerepo=crb install libunwind-devel >/dev/null 2>&1
 rpm -q elfutils-libelf-devel libunwind-devel
 make -C libcareplus/src >"$OUT/libcare-build.log" 2>&1
 echo "make: $?"
